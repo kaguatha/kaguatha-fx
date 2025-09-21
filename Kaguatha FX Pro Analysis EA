@@ -1,0 +1,723 @@
+//+------------------------------------------------------------------+
+//|      Kaguatha FX Pro Analysis EA                                 |
+//|      SMC + EMA + Trendline + Pro Logic + Stats Dashboard         |
+//|      100% MQL5 Logic Only - MetaTrader 5 Compatible              |
+//+------------------------------------------------------------------+
+#property copyright "kaguatha"
+#property version   "4.2"
+#property strict
+
+#include <Trade\Trade.mqh>
+CTrade trade;
+
+//--- Inputs
+input double    LotsMin=0.01;
+input double    LotsMax=5.0;
+input int       MaxPositions=10;
+
+// SMC Toggles
+input bool      Use_BOS=true;
+input bool      Use_ChoCH=true;
+input bool      Use_OB=true;
+input bool      Use_FVG=true;
+input bool      Use_Liquidity=true;
+input bool      Use_PremiumDiscount=true;
+input bool      Use_SupplyDemand=true;
+input bool      Use_Inducement=true;
+input bool      Use_MTF_Confluence=true;
+input ENUM_TIMEFRAMES HTF1=PERIOD_H1;
+input ENUM_TIMEFRAMES HTF2=PERIOD_H4;
+
+// EMA Inputs
+input int       EMA1_Period = 20;
+input int       EMA2_Period = 50;
+input int       EMA3_Period = 100;
+
+// Pro Analysis Inputs
+input int       ConfluenceThreshold = 4; // Number of signals required for entry
+input int       PatternMemoryDepth = 10; // How many patterns to remember
+input int       DangerRangeBars = 10;    // Bars to check for tight range
+input double    DangerRangePips = 10;    // Max pip range to avoid trading
+input int       LossPauseCount = 3;      // Pause after N consecutive losses
+
+// Dashboard Inputs
+input int       DashboardX=10;
+input int       DashboardY=30;
+input int       DashboardWidth=850;
+input int       DashboardHeight=570;
+
+//--- Dashboard Colors
+color dashPurple=clrPurple;
+color dashRed=clrRed;
+color dashBlue=clrBlue;
+color dashGreen=clrGreen;
+color dashBlack=clrBlack;
+
+//--- Global State
+enum Mode { AUTO=0, SWING=1, SCALP=2 };
+Mode g_mode=AUTO;
+bool g_closeAll=false;
+
+// EMA Buffers
+double ema1, ema2, ema3;
+
+// Trendline State
+bool trendUp=true, trendDown=true;
+double trendUpStart=0, trendUpEnd=0, trendDownStart=0, trendDownEnd=0;
+bool userTrendLinePresent=false;
+
+//--- SMC Signal Struct
+struct SMCSignal {
+   bool bos, choch, ob, fvg, liquidity, supplydemand, premiumdiscount, inducement, mtf_ok, ema_ok, trend_ok;
+   string notes;
+};
+SMCSignal g_smcSignal;
+
+//--- Button IDs
+string BTN_SWING="BTN_SWING";
+string BTN_SCALP="BTN_SCALP";
+string BTN_CLOSEALL="BTN_CLOSEALL";
+
+//--- Pro Analysis State
+int signalWin[11] = {0};   // win stats per signal
+int signalLoss[11] = {0};  // loss stats per signal
+int patternWin[100]={0};   // Set size to 100 for flexibility
+int patternLoss[100]={0};
+int patternIdx=0;
+int consecutiveLosses=0;
+bool isPaused=false;
+datetime pauseStart=0;
+string lastDangerZone="";
+
+//+------------------------------------------------------------------+
+//| EA Initialization                                                |
+//+------------------------------------------------------------------+
+int OnInit()
+{
+    DrawDashboard();
+    DrawButtons();
+    return(INIT_SUCCEEDED);
+}
+
+//+------------------------------------------------------------------+
+//| Deinitialization                                                 |
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+{
+    DeleteDashboard();
+    DeleteButtons();
+    DeleteTrendlines();
+}
+
+//+------------------------------------------------------------------+
+//| Main Tick                                                        |
+//+------------------------------------------------------------------+
+void OnTick()
+{
+    // Calculate EMAs
+    ema1 = iMA(_Symbol, _Period, EMA1_Period, 0, MODE_EMA, PRICE_CLOSE, 0);
+    ema2 = iMA(_Symbol, _Period, EMA2_Period, 0, MODE_EMA, PRICE_CLOSE, 0);
+    ema3 = iMA(_Symbol, _Period, EMA3_Period, 0, MODE_EMA, PRICE_CLOSE, 0);
+
+    // Handle Buttons
+    HandleButtonClicks();
+
+    // Danger Zone Detection
+    lastDangerZone = DetectDangerZone();
+
+    // Advanced SMC, EMA, Trendline Analysis
+    g_smcSignal = AnalyzeSMC();
+
+    // Draw dashboard and trendline/SMC marks
+    DrawDashboard();
+    DrawSMCOnChart(g_smcSignal);
+    DrawTrendlines();
+
+    // Entry logic
+    int signal = GetEntrySignal(g_smcSignal);
+
+    // Trade management
+    if(!g_closeAll && !isPaused && lastDangerZone=="")
+        ManagePositions(signal);
+
+    if(g_closeAll)
+        CloseAll();
+
+    // Profit lock (expand as needed)
+    LockProfit();
+}
+
+//+------------------------------------------------------------------+
+//| SMC, EMA, Trendline Confluence Analysis                          |
+//+------------------------------------------------------------------+
+SMCSignal AnalyzeSMC()
+{
+    SMCSignal sig;
+    sig.bos=Use_BOS && DetectBOS();
+    sig.choch=Use_ChoCH && DetectChoCH();
+    sig.ob=Use_OB && DetectOB();
+    sig.fvg=Use_FVG && DetectFVG();
+    sig.liquidity=Use_Liquidity && DetectLiquidity();
+    sig.supplydemand=Use_SupplyDemand && DetectSupplyDemand();
+    sig.premiumdiscount=Use_PremiumDiscount && DetectPremiumDiscount();
+    sig.inducement=Use_Inducement && DetectInducement();
+    sig.mtf_ok=Use_MTF_Confluence ? MultiTFConfluence() : true;
+    sig.ema_ok=EMAConfirm();
+    sig.trend_ok=TrendlineConfirm();
+    sig.notes=SMCNotes(sig);
+    return sig;
+}
+
+//+------------------------------------------------------------------+
+//| Entry Signal: Multi-signal Confluence + Adaptive Weighting       |
+//+------------------------------------------------------------------+
+int CountSignalsOn(SMCSignal &sig)
+{
+    // Adaptive weighting: ignore "cold" signals (winrate < 30%)
+    int count=0;
+    if(sig.bos && SignalSuccessRate(0)>0.3) count++;
+    if(sig.choch && SignalSuccessRate(1)>0.3) count++;
+    if(sig.ob && SignalSuccessRate(2)>0.3) count++;
+    if(sig.fvg && SignalSuccessRate(3)>0.3) count++;
+    if(sig.liquidity && SignalSuccessRate(4)>0.3) count++;
+    if(sig.supplydemand && SignalSuccessRate(5)>0.3) count++;
+    if(sig.premiumdiscount && SignalSuccessRate(6)>0.3) count++;
+    if(sig.inducement && SignalSuccessRate(7)>0.3) count++;
+    if(sig.mtf_ok && SignalSuccessRate(8)>0.3) count++;
+    if(sig.ema_ok && SignalSuccessRate(9)>0.3) count++;
+    if(sig.trend_ok && SignalSuccessRate(10)>0.3) count++;
+    return count;
+}
+
+//+------------------------------------------------------------------+
+//| Pattern Memory: Recent Pattern Success/Failure                    |
+//+------------------------------------------------------------------+
+void UpdatePatternMemory(bool win)
+{
+    if(win) patternWin[patternIdx]++;
+    else patternLoss[patternIdx]++;
+    patternIdx=(patternIdx+1)%PatternMemoryDepth;
+}
+
+//+------------------------------------------------------------------+
+//| Signal Reliability Functions                                     |
+//+------------------------------------------------------------------+
+void UpdateSignalStats(SMCSignal &sig, bool win)
+{
+    if(sig.bos) (win ? signalWin[0]++ : signalLoss[0]++);
+    if(sig.choch) (win ? signalWin[1]++ : signalLoss[1]++);
+    if(sig.ob) (win ? signalWin[2]++ : signalLoss[2]++);
+    if(sig.fvg) (win ? signalWin[3]++ : signalLoss[3]++);
+    if(sig.liquidity) (win ? signalWin[4]++ : signalLoss[4]++);
+    if(sig.supplydemand) (win ? signalWin[5]++ : signalLoss[5]++);
+    if(sig.premiumdiscount) (win ? signalWin[6]++ : signalLoss[6]++);
+    if(sig.inducement) (win ? signalWin[7]++ : signalLoss[7]++);
+    if(sig.mtf_ok) (win ? signalWin[8]++ : signalLoss[8]++);
+    if(sig.ema_ok) (win ? signalWin[9]++ : signalLoss[9]++);
+    if(sig.trend_ok) (win ? signalWin[10]++ : signalLoss[10]++);
+}
+
+double SignalSuccessRate(int idx)
+{
+    int total = signalWin[idx] + signalLoss[idx];
+    if(total == 0) return 0.5;
+    return double(signalWin[idx]) / total;
+}
+
+//+------------------------------------------------------------------+
+//| Dynamic Danger Zone Detection                                    |
+//+------------------------------------------------------------------+
+string DetectDangerZone()
+{
+    double highest=High[iHighest(_Symbol,_Period,MODE_HIGH,DangerRangeBars,1)];
+    double lowest=Low[iLowest(_Symbol,_Period,MODE_LOW,DangerRangeBars,1)];
+    double pipRange=(highest-lowest)/_Point/10;
+    if(pipRange<DangerRangePips)
+        return "Tight Range";
+    // TODO: Add news/session logic here if needed
+    return "";
+}
+
+//+------------------------------------------------------------------+
+//| Pro Entry Logic: Confluence, Danger, Pattern Memory, Pause       |
+//+------------------------------------------------------------------+
+int GetEntrySignal(SMCSignal &sig)
+{
+    // PAUSE if too many consecutive losses
+    if(consecutiveLosses>=LossPauseCount) {
+        isPaused=true;
+        pauseStart=TimeCurrent();
+        return 0;
+    }
+    // Resume after 1 hour pause
+    if(isPaused && (TimeCurrent()-pauseStart)>3600) {
+        isPaused=false;
+        consecutiveLosses=0;
+    }
+
+    // Danger zone: no trade
+    if(lastDangerZone!="") return 0;
+
+    // Pattern memory: if last N patterns lost, skip signal
+    int totalPat=0, patLoss=0;
+    for(int i=0;i<PatternMemoryDepth;i++) {
+        totalPat+=patternWin[i]+patternLoss[i];
+        patLoss+=patternLoss[i];
+    }
+    if(totalPat>=PatternMemoryDepth && patLoss>PatternMemoryDepth*0.6)
+        return 0;
+
+    // Multi-factor confluence
+    int on=CountSignalsOn(sig);
+    if(on>=ConfluenceThreshold)
+    {
+        // Direction: use EMA/trendline as bias, or your logic
+        double price = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+        if(sig.ema_ok && sig.trend_ok)
+        {
+            if(price > ema1 && ema1 > ema2 && ema2 > ema3)
+                return 1; // Buy
+            if(price < ema1 && ema1 < ema2 && ema2 < ema3)
+                return -1; // Sell
+        }
+    }
+    return 0;
+}
+
+//+------------------------------------------------------------------+
+//| Manage Positions (MQL5 Only)                                     |
+//+------------------------------------------------------------------+
+void ManagePositions(int signal)
+{
+    int total=PositionsTotal();
+    double lot=LotsMin;
+    if(total>0)
+        lot=MathMin(LotsMin*(total+1),LotsMax);
+
+    if(signal==1 && !HasOpenPosition(POSITION_TYPE_BUY))
+        trade.Buy(lot,NULL,0,0,0,"KaguathaFX BUY");
+    if(signal==-1 && !HasOpenPosition(POSITION_TYPE_SELL))
+        trade.Sell(lot,NULL,0,0,0,"KaguathaFX SELL");
+}
+
+//+------------------------------------------------------------------+
+//| Trade Result Tracking (call after each trade close)              |
+//+------------------------------------------------------------------+
+void TradeClosed(bool win)
+{
+    if(win) consecutiveLosses=0;
+    else consecutiveLosses++;
+    UpdatePatternMemory(win);
+    UpdateSignalStats(g_smcSignal,win);
+}
+
+//+------------------------------------------------------------------+
+//| Close All Positions (MQL5 Only)                                  |
+//+------------------------------------------------------------------+
+void CloseAll()
+{
+    for(int i=PositionsTotal()-1;i>=0;i--)
+    {
+        ulong ticket=PositionGetTicket(i);
+        if(PositionGetString(POSITION_SYMBOL)==_Symbol)
+            trade.PositionClose(ticket);
+    }
+    g_closeAll=false;
+}
+
+//+------------------------------------------------------------------+
+//| Lock Profit (stub)                                               |
+//+------------------------------------------------------------------+
+void LockProfit()
+{
+    // Implement trailing/locking as needed
+}
+
+//+------------------------------------------------------------------+
+//| Utility: Has open position (MQL5 logic)                          |
+//+------------------------------------------------------------------+
+bool HasOpenPosition(long type)
+{
+    for(int i=0;i<PositionsTotal();i++)
+    {
+        if(PositionGetInteger(POSITION_TYPE)==type && PositionGetString(POSITION_SYMBOL)==_Symbol)
+            return true;
+    }
+    return false;
+}
+
+//+------------------------------------------------------------------+
+//| EMA Confirmation (trend filter)                                  |
+//+------------------------------------------------------------------+
+bool EMAConfirm()
+{
+    double price = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+    bool emaBuy = (price > ema1 && ema1 > ema2 && ema2 > ema3);
+    bool emaSell = (price < ema1 && ema1 < ema2 && ema2 < ema3);
+    if(g_mode==SCALP)
+        return (emaBuy || emaSell);
+    else
+        return (emaBuy || emaSell);
+}
+
+//+------------------------------------------------------------------+
+//| Trendline Analysis & Confirmation (MQL5)                         |
+//+------------------------------------------------------------------+
+bool TrendlineConfirm()
+{
+    userTrendLinePresent=false;
+    int objects=ObjectsTotal();
+    for(int i=0; i<objects; i++)
+    {
+        string name=ObjectName(i);
+        if(ObjectType(name)==OBJ_TREND)
+        {
+            userTrendLinePresent=true;
+            double y1=ObjectGetDouble(0,name,OBJPROP_PRICE1);
+            double y2=ObjectGetDouble(0,name,OBJPROP_PRICE2);
+            double price = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+            if(y2>y1 && price>y2) return true;
+            if(y2<y1 && price<y2) return true;
+        }
+    }
+
+    // Auto trendline
+    double swingHigh=High[iHighest(_Symbol,_Period,MODE_HIGH,20,1)];
+    double swingLow=Low[iLowest(_Symbol,_Period,MODE_LOW,20,1)];
+    double curr=SymbolInfoDouble(_Symbol,SYMBOL_BID);
+
+    trendUp = (curr > swingHigh);
+    trendDown = (curr < swingLow);
+
+    if(g_mode==SCALP)
+        return (trendUp || trendDown);
+    else
+        return (trendUp);
+
+    return true;
+}
+
+//+------------------------------------------------------------------+
+//| Draw Trendlines (auto, MQL5)                                     |
+//+------------------------------------------------------------------+
+void DrawTrendlines()
+{
+    DeleteTrendlines();
+    // Uptrend (swing lows)
+    int lowIdx1=iLowest(_Symbol,_Period,MODE_LOW,20,1);
+    int lowIdx2=iLowest(_Symbol,_Period,MODE_LOW,10,1);
+    datetime t1=Time[lowIdx1], t2=Time[lowIdx2];
+    double p1=Low[lowIdx1], p2=Low[lowIdx2];
+
+    string upName="KFX_TrendUp";
+    ObjectCreate(0,upName,OBJ_TREND,0,t1,p1,t2,p2);
+    ObjectSetInteger(0,upName,OBJPROP_COLOR,dashGreen);
+    ObjectSetInteger(0,upName,OBJPROP_WIDTH,2);
+
+    // Downtrend (swing highs)
+    int highIdx1=iHighest(_Symbol,_Period,MODE_HIGH,20,1);
+    int highIdx2=iHighest(_Symbol,_Period,MODE_HIGH,10,1);
+    datetime t3=Time[highIdx1], t4=Time[highIdx2];
+    double p3=High[highIdx1], p4=High[highIdx2];
+
+    string downName="KFX_TrendDown";
+    ObjectCreate(0,downName,OBJ_TREND,0,t3,p3,t4,p4);
+    ObjectSetInteger(0,downName,OBJPROP_COLOR,dashBlue);
+    ObjectSetInteger(0,downName,OBJPROP_WIDTH,2);
+}
+
+//+------------------------------------------------------------------+
+//| Delete Trendlines (auto only)                                    |
+//+------------------------------------------------------------------+
+void DeleteTrendlines()
+{
+    ObjectDelete(0,"KFX_TrendUp");
+    ObjectDelete(0,"KFX_TrendDown");
+}
+
+//+------------------------------------------------------------------+
+//| DASHBOARD: Pro Stats & Analysis (MQL5)                           |
+//+------------------------------------------------------------------+
+void DrawDashboard()
+{
+    DeleteDashboard();
+    string name="KaguathaFX_Dash";
+    int x=DashboardX, y=DashboardY, w=DashboardWidth, h=DashboardHeight;
+    long chart=ChartID();
+    ObjectCreate(chart,name,OBJ_RECTANGLE_LABEL,0,0,0);
+    ObjectSetInteger(chart,name,OBJPROP_XDISTANCE,x);
+    ObjectSetInteger(chart,name,OBJPROP_YDISTANCE,y);
+    ObjectSetInteger(chart,name,OBJPROP_XSIZE,w);
+    ObjectSetInteger(chart,name,OBJPROP_YSIZE,h);
+    ObjectSetInteger(chart,name,OBJPROP_COLOR,dashPurple);
+    ObjectSetInteger(chart,name,OBJPROP_BACK,true);
+
+    string stats="Kaguatha FX Pro Analysis EA\n";
+    stats+="Pair: "+_Symbol+" | TF: "+EnumToString(_Period)+"\n";
+    stats+="Higher TFs: "+EnumToString(HTF1)+", "+EnumToString(HTF2)+"\n";
+    stats+="Mode: "+ModeToString(g_mode)+"\n";
+    stats+="Confluence: "+(string)CountSignalsOn(g_smcSignal)+" / "+(string)ConfluenceThreshold+" (needed)\n";
+    stats+="Danger Zone: "+(lastDangerZone=="")?"None":lastDangerZone+"\n";
+    stats+="Pause: "+(isPaused?"ON":"OFF")+"  Consecutive Losses: "+(string)consecutiveLosses+" / "+(string)LossPauseCount+"\n";
+    stats+="Pattern Memory (last "+(string)PatternMemoryDepth+"): ";
+    for(int i=0;i<PatternMemoryDepth;i++) stats+=patternWin[i]>0?"W":(patternLoss[i]>0?"L":"-");
+    stats+="\n";
+    stats+="SMC: BOS:"+OnOff(g_smcSignal.bos)+"("+Perc(signalWin[0],signalLoss[0])+") ";
+    stats+="ChoCH:"+OnOff(g_smcSignal.choch)+"("+Perc(signalWin[1],signalLoss[1])+") ";
+    stats+="OB:"+OnOff(g_smcSignal.ob)+"("+Perc(signalWin[2],signalLoss[2])+") ";
+    stats+="FVG:"+OnOff(g_smcSignal.fvg)+"("+Perc(signalWin[3],signalLoss[3])+")\n";
+    stats+="Liquidity:"+OnOff(g_smcSignal.liquidity)+"("+Perc(signalWin[4],signalLoss[4])+") ";
+    stats+="S/D:"+OnOff(g_smcSignal.supplydemand)+"("+Perc(signalWin[5],signalLoss[5])+") ";
+    stats+="Prem/Disc:"+OnOff(g_smcSignal.premiumdiscount)+"("+Perc(signalWin[6],signalLoss[6])+") ";
+    stats+="Induce:"+OnOff(g_smcSignal.inducement)+"("+Perc(signalWin[7],signalLoss[7])+")\n";
+    stats+="MTF:"+OnOff(g_smcSignal.mtf_ok)+"("+Perc(signalWin[8],signalLoss[8])+") ";
+    stats+="EMA:"+OnOff(g_smcSignal.ema_ok)+"("+Perc(signalWin[9],signalLoss[9])+") ";
+    stats+="Trend:"+OnOff(g_smcSignal.trend_ok)+"("+Perc(signalWin[10],signalLoss[10])+")\n";
+    stats+="EMA: "+DoubleToString(ema1,_Digits)+"/"+DoubleToString(ema2,_Digits)+"/"+DoubleToString(ema3,_Digits)+"\n";
+    stats+="Trendline: "+(userTrendLinePresent?"User ":"Auto ")+(g_smcSignal.trend_ok?"OK":"NO")+"\n";
+    stats+="Positions: "+(string)PositionsTotal()+"\n";
+    stats+="Notes: "+g_smcSignal.notes+"\n";
+    ObjectCreate(chart,"KaguathaFX_Text",OBJ_LABEL,0,0,0);
+    ObjectSetInteger(chart,"KaguathaFX_Text",OBJPROP_XDISTANCE,x+10);
+    ObjectSetInteger(chart,"KaguathaFX_Text",OBJPROP_YDISTANCE,y+10);
+    ObjectSetInteger(chart,"KaguathaFX_Text",OBJPROP_FONTSIZE,13);
+    ObjectSetInteger(chart,"KaguathaFX_Text",OBJPROP_COLOR,dashBlue);
+    ObjectSetString(chart,"KaguathaFX_Text",OBJPROP_TEXT,stats);
+}
+
+void DeleteDashboard()
+{
+    ObjectDelete(ChartID(),"KaguathaFX_Dash");
+    ObjectDelete(ChartID(),"KaguathaFX_Text");
+}
+
+string Perc(int win,int loss)
+{
+    int total=win+loss;
+    if(total==0) return "--";
+    return DoubleToString(100.0*win/total,0)+"%";
+}
+
+//+------------------------------------------------------------------+
+//| BUTTONS                                                          |
+//+------------------------------------------------------------------+
+void DrawButtons()
+{
+    long chart=ChartID();
+    // SWING
+    ObjectCreate(chart,BTN_SWING,OBJ_BUTTON,0,0,0);
+    ObjectSetInteger(chart,BTN_SWING,OBJPROP_XDISTANCE,DashboardX+10);
+    ObjectSetInteger(chart,BTN_SWING,OBJPROP_YDISTANCE,DashboardY+DashboardHeight-60);
+    ObjectSetInteger(chart,BTN_SWING,OBJPROP_XSIZE,170);
+    ObjectSetInteger(chart,BTN_SWING,OBJPROP_YSIZE,45);
+    ObjectSetInteger(chart,BTN_SWING,OBJPROP_BGCOLOR,dashPurple);
+    ObjectSetString(chart,BTN_SWING,OBJPROP_TEXT,"Swing Trade");
+    ObjectSetInteger(chart,BTN_SWING,OBJPROP_HIDDEN,false);
+
+    // SCALP
+    ObjectCreate(chart,BTN_SCALP,OBJ_BUTTON,0,0,0);
+    ObjectSetInteger(chart,BTN_SCALP,OBJPROP_XDISTANCE,DashboardX+200);
+    ObjectSetInteger(chart,BTN_SCALP,OBJPROP_YDISTANCE,DashboardY+DashboardHeight-60);
+    ObjectSetInteger(chart,BTN_SCALP,OBJPROP_XSIZE,170);
+    ObjectSetInteger(chart,BTN_SCALP,OBJPROP_YSIZE,45);
+    ObjectSetInteger(chart,BTN_SCALP,OBJPROP_BGCOLOR,dashBlue);
+    ObjectSetString(chart,BTN_SCALP,OBJPROP_TEXT,"Scalp");
+    ObjectSetInteger(chart,BTN_SCALP,OBJPROP_HIDDEN,false);
+
+    // CLOSE ALL
+    ObjectCreate(chart,BTN_CLOSEALL,OBJ_BUTTON,0,0,0);
+    ObjectSetInteger(chart,BTN_CLOSEALL,OBJPROP_XDISTANCE,DashboardX+400);
+    ObjectSetInteger(chart,BTN_CLOSEALL,OBJPROP_YDISTANCE,DashboardY+DashboardHeight-60);
+    ObjectSetInteger(chart,BTN_CLOSEALL,OBJPROP_XSIZE,220);
+    ObjectSetInteger(chart,BTN_CLOSEALL,OBJPROP_YSIZE,45);
+    ObjectSetInteger(chart,BTN_CLOSEALL,OBJPROP_BGCOLOR,dashGreen);
+    ObjectSetString(chart,BTN_CLOSEALL,OBJPROP_TEXT,"CLOSE ALL");
+    ObjectSetInteger(chart,BTN_CLOSEALL,OBJPROP_HIDDEN,false);
+}
+
+void DeleteButtons()
+{
+    ObjectDelete(ChartID(),BTN_SWING);
+    ObjectDelete(ChartID(),BTN_SCALP);
+    ObjectDelete(ChartID(),BTN_CLOSEALL);
+}
+
+//+------------------------------------------------------------------+
+//| Handle Button Clicks                                             |
+//+------------------------------------------------------------------+
+void HandleButtonClicks()
+{
+    long chart=ChartID();
+    // SWING
+    if(ObjectGetInteger(chart,BTN_SWING,OBJPROP_STATE))
+    {
+        g_mode=SWING;
+        ObjectSetInteger(chart,BTN_SWING,OBJPROP_STATE,false);
+    }
+    // SCALP
+    if(ObjectGetInteger(chart,BTN_SCALP,OBJPROP_STATE))
+    {
+        g_mode=SCALP;
+        ObjectSetInteger(chart,BTN_SCALP,OBJPROP_STATE,false);
+    }
+    // CLOSE ALL
+    if(ObjectGetInteger(chart,BTN_CLOSEALL,OBJPROP_STATE))
+    {
+        g_closeAll=true;
+        ObjectSetInteger(chart,BTN_CLOSEALL,OBJPROP_STATE,false);
+    }
+}
+
+//+------------------------------------------------------------------+
+//| SMC Drawing (stub)                                               |
+//+------------------------------------------------------------------+
+void DrawSMCOnChart(SMCSignal &sig)
+{
+    // Expand: draw OB/FVG/BOS boxes/lines if desired
+}
+
+//+------------------------------------------------------------------+
+//| SMC Detection Implementations                                    |
+//+------------------------------------------------------------------+
+
+//--- Order Block Detection (see explanation above)
+bool DetectOB()
+{
+    int barsToCheck = 40; // how many bars back to look
+    double impulseRatio = 2.0; // impulse candle must be X times larger than its OB
+    for(int i=barsToCheck; i>2; i--)
+    {
+        // Check for bearish OB (for long setup)
+        if(Close[i] > Open[i]  // Bullish candle
+           && Close[i-1] < Open[i-1] // Next bar is bearish (impulse)
+           && MathAbs(Close[i-1]-Open[i-1]) > impulseRatio*MathAbs(Close[i]-Open[i]) // Impulse size
+           && Low[i-1] < Low[i] // Impulse breaks OB low
+          )
+        {
+            bool fresh = true;
+            for(int j=i-2;j>=1 && j>i-10;j--)
+                if(Low[j] < Low[i]) fresh = false;
+            if(fresh)
+                return true;
+        }
+
+        // Check for bullish OB (for short setup)
+        if(Close[i] < Open[i]  // Bearish candle
+           && Close[i-1] > Open[i-1] // Next bar is bullish (impulse)
+           && MathAbs(Close[i-1]-Open[i-1]) > impulseRatio*MathAbs(Close[i]-Open[i]) // Impulse size
+           && High[i-1] > High[i] // Impulse breaks OB high
+          )
+        {
+            bool fresh = true;
+            for(int j=i-2;j>=1 && j>i-10;j--)
+                if(High[j] > High[i]) fresh = false;
+            if(fresh)
+                return true;
+        }
+    }
+    return false;
+}
+
+//--- Fair Value Gap (FVG) Detection
+bool DetectFVG()
+{
+    int barsToCheck = 40;
+    double minGap = 2 * _Point * 10; // minimum size of gap in points (adjust for symbol)
+    for(int i=barsToCheck; i>2; i--)
+    {
+        // Bullish FVG: Low[i] > High[i-2]
+        if(Low[i] > High[i-2] && (Low[i] - High[i-2]) > minGap)
+        {
+            bool filled = false;
+            for(int j=i-1; j>=i-10 && j>=0; j--)
+                if(Low[j] <= High[i-2]) filled=true;
+            if(!filled)
+                return true;
+        }
+        // Bearish FVG: High[i] < Low[i-2]
+        if(High[i] < Low[i-2] && (Low[i-2] - High[i]) > minGap)
+        {
+            bool filled = false;
+            for(int j=i-1; j>=i-10 && j>=0; j--)
+                if(High[j] >= Low[i-2]) filled=true;
+            if(!filled)
+                return true;
+        }
+    }
+    return false;
+}
+
+//--- Break of Structure (BOS) Detection
+bool DetectBOS()
+{
+    int swingLookback = 15; // bars to look back for swing
+    int bosLookback = 20;   // bars for BOS event
+    int buffer = 2;         // bars to avoid overlap
+    double minBreak = 2 * _Point * 10; // min break in points
+
+    // Bullish BOS: price breaks previous swing high
+    int swingHighBar = iHighest(_Symbol, _Period, MODE_HIGH, swingLookback, buffer);
+    double swingHigh = High[swingHighBar];
+
+    for(int i=1; i<=bosLookback; i++)
+    {
+        if(High[i] > swingHigh + minBreak)
+            return true;
+    }
+
+    // Bearish BOS: price breaks previous swing low
+    int swingLowBar = iLowest(_Symbol, _Period, MODE_LOW, swingLookback, buffer);
+    double swingLow = Low[swingLowBar];
+
+    for(int i=1; i<=bosLookback; i++)
+    {
+        if(Low[i] < swingLow - minBreak)
+            return true;
+    }
+
+    return false;
+}
+
+//--- (Stub) Other SMC
+bool DetectChoCH() { return false; }
+bool DetectLiquidity() { return false; }
+bool DetectSupplyDemand() { return false; }
+bool DetectPremiumDiscount() { return false; }
+bool DetectInducement() { return false; }
+bool MultiTFConfluence() { return true; }
+
+//+------------------------------------------------------------------+
+//| Utility: SMC Notes                                               |
+//+------------------------------------------------------------------+
+string SMCNotes(SMCSignal &sig)
+{
+    string n="";
+    if(sig.bos) n+="BOS ";
+    if(sig.choch) n+="ChoCH ";
+    if(sig.ob) n+="OB ";
+    if(sig.fvg) n+="FVG ";
+    if(sig.liquidity) n+="Liquidity ";
+    if(sig.supplydemand) n+="S/D ";
+    if(sig.premiumdiscount) n+="Premium/Discount ";
+    if(sig.inducement) n+="Inducement ";
+    if(sig.mtf_ok) n+="MTF_OK ";
+    if(sig.ema_ok) n+="EMA_OK ";
+    if(sig.trend_ok) n+="TREND_OK ";
+    return n;
+}
+
+//+------------------------------------------------------------------+
+//| Utility: On/Off Text                                             |
+//+------------------------------------------------------------------+
+string OnOff(bool v) { return v?"ON":"off"; }
+string ModeToString(Mode m)
+{
+    switch(m)
+    {
+        case AUTO: return "AUTO";
+        case SWING: return "SWING";
+        case SCALP: return "SCALP";
+    }
+    return "AUTO";
+}
+//+------------------------------------------------------------------+
